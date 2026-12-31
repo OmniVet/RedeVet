@@ -1,0 +1,148 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function logado() { return request.auth != null; }
+    function eu() { return request.auth.uid; }
+    function admin() { return logado() && exists(/databases/$(database)/documents/admins/$(eu())); }
+    function perfil(uid) { return get(/databases/$(database)/documents/profiles/$(uid)).data; }
+    function temPerfil(uid) { return exists(/databases/$(database)/documents/profiles/$(uid)); }
+    function aprovado(uid) { return temPerfil(uid) && perfil(uid).status == 'aprovado'; }
+    function aceito(de, para) {
+      return exists(/databases/$(database)/documents/pedidos/$(de + '_' + para))
+        && get(/databases/$(database)/documents/pedidos/$(de + '_' + para)).data.status == 'aceito';
+    }
+
+    function texto(v, max) { return v is string && v.size() <= max; }
+    function lista(v, max) { return v is list && v.size() <= max; }
+    function nomeCompleto(uid) {
+      return perfil(uid).categoria == 'emp' ? perfil(uid).nome : perfil(uid).nome + ' ' + perfil(uid).sobrenome;
+    }
+
+    function perfilValido() {
+      let d = request.resource.data;
+      return d.keys().hasOnly(['nome','sobrenome','pronome','categoria','funcoes','cidade','uf','bio','areas','crmvUf','anoFormacao','cursosDetalhados','oferece','extras','plantao','procedimentos','contrato','contratos','horas','vagas','h24','detalheVagas','endereco','habilidades','cidades','bairros','outrosBairros','servicos','atende','local','formacao','detalheFormacao',
+               'titulo','cirurgias','cursos','outrosCursos','urgencia','internacao','crmv','faculdade','semestre',
+               'disponibilidade','experiencia','foto','status','atualizado'])
+        && texto(d.nome, 80) && d.nome.size() > 1 && texto(d.sobrenome, 60)
+        && (d.categoria == 'emp' || d.sobrenome.size() > 1)
+        && d.contrato in ['', 'CLT', 'PJ', 'Autônomo', 'Indiferente']
+        && d.contratos is map && d.contratos.size() <= 10 && d.contratos.values().hasOnly(['CLT', 'PJ', 'Autônomo', 'Indiferente'])
+        && d.horas is int && d.horas >= 0 && d.horas <= 40
+        && lista(d.procedimentos, 30)
+        && texto(d.crmvUf, 2) && d.anoFormacao is int && (d.anoFormacao == 0 || (d.anoFormacao >= 1950 && d.anoFormacao <= 2030))
+        && lista(d.cursosDetalhados, 8) && lista(d.oferece, 8) && lista(d.extras, 6) && lista(d.plantao, 8)
+        && lista(d.vagas, 10) && lista(d.habilidades, 7) && d.h24 in ['', 'sim']
+        && texto(d.detalheVagas, 600) && texto(d.endereco, 150)
+        && d.pronome in ['', 'Dr.', 'Dra.']
+        && d.categoria in ['vet','est','aux','banho','emp']
+        && (d.categoria == 'vet' || d.pronome == '')
+        && lista(d.funcoes, 4) && lista(d.areas, 8) && lista(d.atende, 3) && lista(d.formacao, 10)
+        && texto(d.local, 120) && texto(d.detalheFormacao, 200) && lista(d.cirurgias, 3)
+        && lista(d.cursos, 6) && lista(d.disponibilidade, 7)
+        && lista(d.cidades, 10) && lista(d.bairros, 40) && lista(d.servicos, 9)
+        && texto(d.outrosBairros, 300)
+        && texto(d.cidade, 60) && texto(d.uf, 2) && texto(d.bio, 500) && texto(d.titulo, 80)
+        && texto(d.outrosCursos, 200) && texto(d.crmv, 20) && texto(d.faculdade, 100) && texto(d.semestre, 20)
+        && d.urgencia in ['', 'sim', 'nao'] && d.internacao in ['', 'sim', 'nao']
+        && d.experiencia is int && d.experiencia >= 0 && d.experiencia <= 70
+        && d.foto is string && d.foto.size() < 200000
+        && (d.foto == '' || d.foto.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+'));
+    }
+
+    // Mudou algo que você conferiu? O perfil volta para a fila de aprovação.
+    function mudouDadoConferido() {
+      return request.resource.data.diff(resource.data).affectedKeys()
+        .hasAny(['nome','sobrenome','pronome','categoria','crmv','crmvUf','anoFormacao','titulo','faculdade','foto']);
+    }
+
+    // Só você cria administradores, direto no console do Firebase.
+    match /admins/{uid} {
+      allow get: if logado() && eu() == uid;
+      allow write: if false;
+    }
+
+    // Dados pessoais e documento: só o dono e o administrador.
+    match /documentos/{uid} {
+      allow get: if logado() && (eu() == uid || admin());
+      allow create, update: if admin() || (logado() && eu() == uid
+        && (!temPerfil(uid) || perfil(uid).status == 'pendente')
+        && request.resource.data.keys().hasOnly(['cnpj','responsavel','cpf','rg','nascimento','telefone','foto','aceite'])
+        && texto(request.resource.data.cnpj, 18) && texto(request.resource.data.responsavel, 100)
+        && texto(request.resource.data.cpf, 14) && request.resource.data.cpf.size() >= 11
+        && texto(request.resource.data.rg, 20) && texto(request.resource.data.nascimento, 10)
+        && texto(request.resource.data.telefone, 20) && texto(request.resource.data.foto, 400000)
+        && request.resource.data.aceite is int);
+      allow delete: if admin() || (logado() && eu() == uid);
+    }
+
+    match /profiles/{uid} {
+      allow get: if logado() && (eu() == uid || admin()
+                   || (resource.data.status == 'aprovado' && aprovado(eu())));
+      allow list: if admin() || (logado() && resource.data.status == 'aprovado' && aprovado(eu()));
+      allow create: if logado() && eu() == uid && perfilValido()
+                    && request.resource.data.status == 'pendente'
+                    && exists(/databases/$(database)/documents/documentos/$(uid));
+      allow update: if admin() || (logado() && eu() == uid && perfilValido()
+                    && resource.data.status != 'bloqueado'
+                    && (request.resource.data.status == 'pendente'
+                        || (request.resource.data.status == resource.data.status && !mudouDadoConferido())));
+      allow delete: if admin() || (logado() && eu() == uid && resource.data.status != 'bloqueado');
+    }
+
+    // Contato: visível se o dono marcou "mostrar", ou depois de um pedido aceito.
+    match /contatos/{uid} {
+      allow get: if logado() && (eu() == uid || admin()
+                   || (aprovado(eu()) && aprovado(uid) && (resource.data.publico == true || aceito(eu(), uid) || aceito(uid, eu()))));
+      allow create, update: if logado() && eu() == uid
+                   && request.resource.data.keys().hasOnly(['whatsapp','email','publico'])
+                   && request.resource.data.publico is bool
+                   && request.resource.data.whatsapp is string && request.resource.data.whatsapp.size() <= 20
+                   && request.resource.data.email == request.auth.token.email;
+      allow delete: if admin() || (logado() && eu() == uid);
+    }
+
+    // Fotos extras. Só mudam com o perfil "pendente", para você revisar antes de aparecerem.
+    function fotoValida(f) {
+      return f is string && f.size() < 250000 && f.matches('data:image/jpeg;base64,[A-Za-z0-9+/=]+');
+    }
+    match /galerias/{uid} {
+      allow get: if logado() && (eu() == uid || admin() || (aprovado(uid) && aprovado(eu())));
+      allow create, update: if logado() && eu() == uid && temPerfil(uid) && perfil(uid).status == 'pendente'
+        && request.resource.data.keys().hasOnly(['fotos'])
+        && request.resource.data.fotos is list && request.resource.data.fotos.size() <= 3
+        && (request.resource.data.fotos.size() < 1 || fotoValida(request.resource.data.fotos[0]))
+        && (request.resource.data.fotos.size() < 2 || fotoValida(request.resource.data.fotos[1]))
+        && (request.resource.data.fotos.size() < 3 || fotoValida(request.resource.data.fotos[2]));
+      allow delete: if admin() || (logado() && eu() == uid);
+    }
+
+    match /pedidos/{id} {
+      allow read: if logado() && (admin() || resource.data.de == eu() || resource.data.para == eu());
+      allow create: if logado()
+                   && request.resource.data.keys().hasOnly(['de','para','deNome','paraNome','status','criado'])
+                   && request.resource.data.de == eu()
+                   && request.resource.data.para != eu()
+                   && id == eu() + '_' + request.resource.data.para
+                   && request.resource.data.status == 'pendente'
+                   && aprovado(eu()) && aprovado(request.resource.data.para)
+                   && request.resource.data.deNome == nomeCompleto(eu())
+                   && request.resource.data.paraNome == nomeCompleto(request.resource.data.para);
+      allow update: if logado() && resource.data.para == eu()
+                   && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+                   && request.resource.data.status in ['aceito','recusado'];
+      // Pedido recusado não pode ser apagado, para ninguém insistir de novo.
+      allow delete: if admin() || (logado() && resource.data.status != 'recusado'
+                   && (resource.data.de == eu() || resource.data.para == eu()));
+    }
+
+    match /denuncias/{id} {
+      allow create: if logado() && aprovado(eu())
+                   && request.resource.data.keys().hasOnly(['de','alvo','alvoNome','motivo','criado'])
+                   && request.resource.data.de == eu()
+                   && request.resource.data.motivo is string
+                   && request.resource.data.motivo.size() <= 500;
+      allow read, delete: if admin();
+    }
+  }
+}
